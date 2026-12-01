@@ -27,14 +27,42 @@ const (
 	maxReplicaBytes = 4 << 20
 )
 
+type Role uint8
+
+const (
+	RoleNone Role = iota
+	RoleReader
+	RoleWriter
+	RoleOperator
+	RoleAdmin
+)
+
+func (r Role) String() string {
+	switch r {
+	case RoleReader:
+		return "reader"
+	case RoleWriter:
+		return "writer"
+	case RoleOperator:
+		return "operator"
+	case RoleAdmin:
+		return "admin"
+	default:
+		return "none"
+	}
+}
+
+func (r Role) Allows(required Role) bool {
+	return r >= required
+}
+
 type API struct {
 	broker                     *broker.Broker
 	readOnly                   bool
 	leaderResolver             LeaderResolver
 	selfURL                    string
 	requireRequestID           bool
-	clientToken                string
-	adminToken                 string
+	tokens                     map[string]Role
 	replicationToken           string
 	replicationMetricsProvider func() (any, error)
 }
@@ -105,7 +133,11 @@ func NewHandler(b *broker.Broker) http.Handler {
 }
 
 func NewAuthenticatedHandler(b *broker.Broker, clientToken string) http.Handler {
-	a := &API{broker: b, clientToken: clientToken}
+	tokens := make(map[string]Role)
+	if clientToken != "" {
+		tokens[clientToken] = RoleWriter
+	}
+	a := &API{broker: b, tokens: tokens}
 	return a.handler()
 }
 
@@ -113,8 +145,22 @@ func NewAuthenticatedHandlerWithAdmin(b *broker.Broker, clientToken, adminToken 
 	if adminToken != "" && adminToken == clientToken {
 		return nil, errors.New("client and admin tokens must be different")
 	}
-	a := &API{broker: b, clientToken: clientToken, adminToken: adminToken}
+	tokens := make(map[string]Role)
+	if clientToken != "" {
+		tokens[clientToken] = RoleWriter
+	}
+	if adminToken != "" {
+		tokens[adminToken] = RoleAdmin
+	}
+	a := &API{broker: b, tokens: tokens}
 	return a.handler(), nil
+}
+
+// NewAuthenticatedHandlerWithRoles creates a handler with fine-grained token-to-role
+// mapping. Tokens map to a Role; endpoints require a minimum role to access.
+func NewAuthenticatedHandlerWithRoles(b *broker.Broker, tokens map[string]Role) http.Handler {
+	a := &API{broker: b, tokens: tokens}
+	return a.handler()
 }
 
 func NewLeaderHandler(b *broker.Broker, replicationToken string, metrics func() (any, error)) (http.Handler, error) {
@@ -131,7 +177,14 @@ func NewAuthenticatedHandlerWithLeader(b *broker.Broker, clientToken, adminToken
 	if selfURL == "" {
 		return nil, errors.New("self URL is required in cluster mode")
 	}
-	a := &API{broker: b, clientToken: clientToken, adminToken: adminToken, leaderResolver: resolve, selfURL: selfURL}
+	tokens := make(map[string]Role)
+	if clientToken != "" {
+		tokens[clientToken] = RoleWriter
+	}
+	if adminToken != "" {
+		tokens[adminToken] = RoleAdmin
+	}
+	a := &API{broker: b, tokens: tokens, leaderResolver: resolve, selfURL: selfURL}
 	return a.handler(), nil
 }
 
@@ -152,11 +205,17 @@ func NewAuthenticatedLeaderHandlerWithAdmin(b *broker.Broker, replicationToken, 
 	if metrics == nil {
 		return nil, errors.New("replication metrics provider is required")
 	}
+	tokens := make(map[string]Role)
+	if clientToken != "" {
+		tokens[clientToken] = RoleWriter
+	}
+	if adminToken != "" {
+		tokens[adminToken] = RoleAdmin
+	}
 	a := &API{
 		broker:                     b,
 		requireRequestID:           true,
-		clientToken:                clientToken,
-		adminToken:                 adminToken,
+		tokens:                     tokens,
 		replicationToken:           replicationToken,
 		replicationMetricsProvider: metrics,
 	}
@@ -184,25 +243,30 @@ func NewAuthenticatedFollowerHandlerWithAdmin(b *broker.Broker, replicationToken
 	if err := b.SetReadOnly(); err != nil {
 		return nil, err
 	}
-	a := &API{broker: b, readOnly: true, clientToken: clientToken, adminToken: adminToken, replicationToken: replicationToken}
+	tokens := make(map[string]Role)
+	if clientToken != "" {
+		tokens[clientToken] = RoleWriter
+	}
+	if adminToken != "" {
+		tokens[adminToken] = RoleAdmin
+	}
+	a := &API{broker: b, readOnly: true, tokens: tokens, replicationToken: replicationToken}
 	return a.handler(), nil
 }
 
 func (a *API) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("/v1/publish", a.authenticateClient(http.HandlerFunc(a.publish)))
-	mux.Handle("/v1/publish-batch", a.authenticateClient(http.HandlerFunc(a.publishBatch)))
-	mux.Handle("/v1/fetch", a.authenticateClient(http.HandlerFunc(a.fetch)))
-	mux.Handle("/v1/groups/fetch", a.authenticateClient(http.HandlerFunc(a.fetchGroup)))
-	mux.Handle("/v1/groups/commit", a.authenticateClient(http.HandlerFunc(a.commit)))
-	mux.Handle("/v1/groups/join", a.authenticateClient(http.HandlerFunc(a.joinGroup)))
-	mux.Handle("/v1/groups/heartbeat", a.authenticateClient(http.HandlerFunc(a.heartbeatGroup)))
-	mux.Handle("/v1/groups/leave", a.authenticateClient(http.HandlerFunc(a.leaveGroup)))
-	mux.Handle("/v1/groups/members", a.authenticateClient(http.HandlerFunc(a.listGroup)))
-	if a.adminToken != "" {
-		mux.Handle("/v1/topics/retain", a.authenticateAdmin(http.HandlerFunc(a.retain)))
-		mux.Handle("/v1/snapshot", a.authenticateAdmin(http.HandlerFunc(a.snapshot)))
-	}
+	mux.Handle("/v1/publish", a.authenticate(RoleWriter)(http.HandlerFunc(a.publish)))
+	mux.Handle("/v1/publish-batch", a.authenticate(RoleWriter)(http.HandlerFunc(a.publishBatch)))
+	mux.Handle("/v1/fetch", a.authenticate(RoleReader)(http.HandlerFunc(a.fetch)))
+	mux.Handle("/v1/groups/fetch", a.authenticate(RoleReader)(http.HandlerFunc(a.fetchGroup)))
+	mux.Handle("/v1/groups/commit", a.authenticate(RoleWriter)(http.HandlerFunc(a.commit)))
+	mux.Handle("/v1/groups/join", a.authenticate(RoleWriter)(http.HandlerFunc(a.joinGroup)))
+	mux.Handle("/v1/groups/heartbeat", a.authenticate(RoleWriter)(http.HandlerFunc(a.heartbeatGroup)))
+	mux.Handle("/v1/groups/leave", a.authenticate(RoleWriter)(http.HandlerFunc(a.leaveGroup)))
+	mux.Handle("/v1/groups/members", a.authenticate(RoleReader)(http.HandlerFunc(a.listGroup)))
+	mux.Handle("/v1/topics/retain", a.authenticate(RoleOperator)(http.HandlerFunc(a.retain)))
+	mux.Handle("/v1/snapshot", a.authenticate(RoleOperator)(http.HandlerFunc(a.snapshot)))
 	mux.HandleFunc("/", a.notFound)
 	if a.readOnly {
 		mux.HandleFunc("/internal/replication/status", a.replicationStatus)
@@ -219,43 +283,37 @@ func (a *API) handler() http.Handler {
 	return mux
 }
 
-func (a *API) authenticateClient(next http.Handler) http.Handler {
-	if a.clientToken == "" {
-		return next
+func (a *API) authenticate(required Role) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if required == RoleNone {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if len(a.tokens) == 0 {
+				next.ServeHTTP(w, r)
+				return
+			}
+			authorization := r.Header.Values("Authorization")
+			var tokenRole Role
+			var found bool
+			if len(authorization) == 1 {
+				scheme, credential, ok := strings.Cut(authorization[0], " ")
+				if ok && strings.EqualFold(scheme, "Bearer") {
+					if role, exists := a.tokens[credential]; exists {
+						tokenRole = role
+						found = true
+					}
+				}
+			}
+			if !found || !tokenRole.Allows(required) {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				writeError(w, http.StatusUnauthorized, "insufficient role for endpoint")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
 	}
-	want := []byte(a.clientToken)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authorization := r.Header.Values("Authorization")
-		valid := false
-		if len(authorization) == 1 {
-			scheme, credential, found := strings.Cut(authorization[0], " ")
-			valid = found && strings.EqualFold(scheme, "Bearer") && subtle.ConstantTimeCompare([]byte(credential), want) == 1
-		}
-		if !valid {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeError(w, http.StatusUnauthorized, "invalid client token")
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func (a *API) authenticateAdmin(next http.Handler) http.Handler {
-	want := []byte(a.adminToken)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authorization := r.Header.Values("Authorization")
-		valid := false
-		if len(authorization) == 1 {
-			scheme, credential, found := strings.Cut(authorization[0], " ")
-			valid = found && strings.EqualFold(scheme, "Bearer") && subtle.ConstantTimeCompare([]byte(credential), want) == 1
-		}
-		if !valid {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeError(w, http.StatusUnauthorized, "invalid admin token")
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 func (a *API) publish(w http.ResponseWriter, r *http.Request) {
