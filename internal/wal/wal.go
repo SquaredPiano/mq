@@ -63,6 +63,8 @@ type Entry struct {
 	Topic            string
 	Group            string
 	RequestID        string
+	ProducerID       string
+	Sequence         uint64
 	MemberID         string
 	MemberAction     uint8
 	MemberPartitions uint8
@@ -538,14 +540,14 @@ func (w *WAL) AppendBatch(topic string, records []messageLog.Record) error {
 	return w.appendFrameLocked(kindBatch, payload)
 }
 
-func (w *WAL) AppendIdempotentBatch(requestID, topic string, records []messageLog.Record) error {
+func (w *WAL) AppendIdempotentBatch(requestID, topic, producerID string, sequence uint64, records []messageLog.Record) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.readyLocked(); err != nil {
 		return err
 	}
 
-	payload, err := encodeIdempotentBatch(requestID, topic, records)
+	payload, err := encodeIdempotentBatch(requestID, topic, producerID, sequence, records)
 	if err != nil {
 		return err
 	}
@@ -975,7 +977,7 @@ func encodeEntry(entry Entry) (byte, []byte, error) {
 		payload, err := encodeBatch(entry.Topic, entry.Records)
 		return kindBatch, payload, err
 	case IdempotentBatchEntry:
-		payload, err := encodeIdempotentBatch(entry.RequestID, entry.Topic, entry.Records)
+		payload, err := encodeIdempotentBatch(entry.RequestID, entry.Topic, entry.ProducerID, entry.Sequence, entry.Records)
 		return kindIdempotentBatch, payload, err
 	case RetentionEntry:
 		payload, err := encodeRetention(entry.Topic, entry.StartOffset)
@@ -1125,12 +1127,15 @@ func encodeBatch(topic string, records []messageLog.Record) ([]byte, error) {
 	return payload, nil
 }
 
-func encodeIdempotentBatch(requestID, topic string, records []messageLog.Record) ([]byte, error) {
+func encodeIdempotentBatch(requestID, topic, producerID string, sequence uint64, records []messageLog.Record) ([]byte, error) {
 	if len(requestID) == 0 || len(requestID) > maxStringBytes {
 		return nil, errors.New("request ID must fit in a non-empty WAL string")
 	}
 	if len(topic) == 0 || len(topic) > maxStringBytes {
 		return nil, errors.New("topic must fit in a non-empty WAL string")
+	}
+	if len(producerID) > maxStringBytes {
+		return nil, errors.New("producer ID exceeds WAL string limit")
 	}
 	if len(records) == 0 || len(records) > maxBatchRecords {
 		return nil, fmt.Errorf("idempotent batch must contain 1 to %d records", maxBatchRecords)
@@ -1148,6 +1153,7 @@ func encodeIdempotentBatch(requestID, topic string, records []messageLog.Record)
 		}
 		payloadSize += recordFixedBytes + len(record.Key) + len(record.Value)
 	}
+	payloadSize += 2 + len(producerID) + 8
 
 	payload := make([]byte, 0, payloadSize)
 	payload = appendString(payload, requestID)
@@ -1156,6 +1162,8 @@ func encodeIdempotentBatch(requestID, topic string, records []messageLog.Record)
 	for _, record := range records {
 		payload = appendEncodedRecord(payload, record)
 	}
+	payload = appendString(payload, producerID)
+	payload = appendUint64(payload, sequence)
 	return payload, nil
 }
 
@@ -1267,10 +1275,18 @@ func decodeEntry(kind byte, payload []byte) (Entry, error) {
 				return Entry{}, err
 			}
 		}
+		producerID, err := reader.readString()
+		if err != nil {
+			return Entry{}, err
+		}
+		sequence, err := reader.readUint64()
+		if err != nil {
+			return Entry{}, err
+		}
 		if err := reader.requireDone(); err != nil {
 			return Entry{}, err
 		}
-		return Entry{Kind: IdempotentBatchEntry, RequestID: requestID, Topic: topic, Records: records}, nil
+		return Entry{Kind: IdempotentBatchEntry, RequestID: requestID, Topic: topic, ProducerID: producerID, Sequence: sequence, Records: records}, nil
 	case kindCommit:
 		group, err := reader.readString()
 		if err != nil {

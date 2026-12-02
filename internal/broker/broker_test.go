@@ -418,3 +418,175 @@ func TestBrokerReady(t *testing.T) {
 		t.Fatal("expected broker not ready after Close")
 	}
 }
+
+func TestProducerSequenceDuplicate(t *testing.T) {
+	dir := t.TempDir()
+	queue, err := OpenWithOptions(dir, OpenOptions{
+		GroupCommitWindow: DefaultGroupCommitWindow,
+		WALSegmentBytes:   DefaultWALSegmentBytes,
+		PartitionCount:    1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer queue.Close()
+
+	if _, err := queue.Publish("events", []byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+
+	offsets1, err := queue.PublishBatchWithProducer("events", "p1", 1, []Message{{Key: []byte("k"), Value: []byte("v1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offsets1) != 1 || offsets1[0] != 1 {
+		t.Fatalf("expected offset 1, got %v", offsets1)
+	}
+
+	offsets2, err := queue.PublishBatchWithProducer("events", "p1", 1, []Message{{Key: []byte("k"), Value: []byte("v2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offsets2) != 1 || offsets2[0] != 1 {
+		t.Fatalf("expected offset 1 (duplicate), got %v", offsets2)
+	}
+
+	offsets3, err := queue.PublishBatchWithProducer("events", "p1", 2, []Message{{Key: []byte("k"), Value: []byte("v3")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offsets3) != 1 || offsets3[0] != 2 {
+		t.Fatalf("expected offset 2, got %v", offsets3)
+	}
+}
+
+func TestProducerSequenceGap(t *testing.T) {
+	dir := t.TempDir()
+	queue, err := OpenWithOptions(dir, OpenOptions{
+		GroupCommitWindow: DefaultGroupCommitWindow,
+		WALSegmentBytes:   DefaultWALSegmentBytes,
+		PartitionCount:    1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer queue.Close()
+
+	if _, err := queue.Publish("events", []byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := queue.PublishBatchWithProducer("events", "p1", 1, []Message{{Key: []byte("k"), Value: []byte("v1")}}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = queue.PublishBatchWithProducer("events", "p1", 3, []Message{{Key: []byte("k"), Value: []byte("v3")}})
+	if err == nil {
+		t.Fatal("expected sequence gap error")
+	}
+	if !errors.Is(err, ErrProducerSequenceGap) {
+		t.Fatalf("expected ErrProducerSequenceGap, got %v", err)
+	}
+
+	_, err = queue.PublishBatchWithProducer("events", "p1", 0, []Message{{Key: []byte("k"), Value: []byte("v0")}})
+	if err == nil {
+		t.Fatal("expected sequence 0 error")
+	}
+	if !errors.Is(err, ErrProducerSequenceGap) {
+		t.Fatalf("expected ErrProducerSequenceGap, got %v", err)
+	}
+}
+
+func TestProducerSequenceDifferentProducers(t *testing.T) {
+	dir := t.TempDir()
+	queue, err := OpenWithOptions(dir, OpenOptions{
+		GroupCommitWindow: DefaultGroupCommitWindow,
+		WALSegmentBytes:   DefaultWALSegmentBytes,
+		PartitionCount:    1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer queue.Close()
+
+	if _, err := queue.Publish("events", []byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := queue.PublishBatchWithProducer("events", "p1", 1, []Message{{Key: []byte("k"), Value: []byte("v1")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.PublishBatchWithProducer("events", "p2", 1, []Message{{Key: []byte("k"), Value: []byte("v2")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.PublishBatchWithProducer("events", "p1", 2, []Message{{Key: []byte("k"), Value: []byte("v3")}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProducerSequenceSnapshotRestore(t *testing.T) {
+	dir := t.TempDir()
+	queue, err := OpenWithOptions(dir, OpenOptions{
+		GroupCommitWindow: DefaultGroupCommitWindow,
+		WALSegmentBytes:   DefaultWALSegmentBytes,
+		PartitionCount:    1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := queue.Publish("events", []byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.PublishBatchWithProducer("events", "p1", 1, []Message{{Key: []byte("k"), Value: []byte("v1")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.PublishBatchWithProducer("events", "p1", 2, []Message{{Key: []byte("k"), Value: []byte("v2")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.PublishBatchWithProducer("events", "p1", 3, []Message{{Key: []byte("k"), Value: []byte("v3")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.PublishBatchWithProducer("events", "p1", 4, []Message{{Key: []byte("k"), Value: []byte("v4")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.PublishBatchWithProducer("events", "p1", 5, []Message{{Key: []byte("k"), Value: []byte("v5")}}); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := queue.CreateSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := OpenWithOptions(dir, OpenOptions{
+		GroupCommitWindow: DefaultGroupCommitWindow,
+		WALSegmentBytes:   DefaultWALSegmentBytes,
+		PartitionCount:    1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	_ = info
+
+	offsets, err := reopened.PublishBatchWithProducer("events", "p1", 5, []Message{{Key: []byte("k"), Value: []byte("v2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offsets) != 1 || offsets[0] != 5 {
+		t.Fatalf("expected offset 5 (duplicate after restore), got %v", offsets)
+	}
+
+	offsets, err = reopened.PublishBatchWithProducer("events", "p1", 6, []Message{{Key: []byte("k"), Value: []byte("v3")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offsets) != 1 || offsets[0] != 6 {
+		t.Fatalf("expected offset 6, got %v", offsets)
+	}
+}

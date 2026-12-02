@@ -68,10 +68,12 @@ type API struct {
 }
 
 type publishRequest struct {
-	Topic     string  `json:"topic"`
-	RequestID *string `json:"request_id,omitempty"`
-	Key       []byte  `json:"key"`
-	Value     []byte  `json:"value"`
+	Topic      string  `json:"topic"`
+	RequestID  *string `json:"request_id,omitempty"`
+	ProducerID *string `json:"producer_id,omitempty"`
+	Sequence   *uint64 `json:"sequence,omitempty"`
+	Key        []byte  `json:"key"`
+	Value      []byte  `json:"value"`
 }
 
 type publishMessage struct {
@@ -80,9 +82,11 @@ type publishMessage struct {
 }
 
 type publishBatchRequest struct {
-	Topic     string           `json:"topic"`
-	RequestID *string          `json:"request_id,omitempty"`
-	Messages  []publishMessage `json:"messages"`
+	Topic      string           `json:"topic"`
+	RequestID  *string          `json:"request_id,omitempty"`
+	ProducerID *string          `json:"producer_id,omitempty"`
+	Sequence   *uint64          `json:"sequence,omitempty"`
+	Messages   []publishMessage `json:"messages"`
 }
 
 type fetchRequest struct {
@@ -156,8 +160,6 @@ func NewAuthenticatedHandlerWithAdmin(b *broker.Broker, clientToken, adminToken 
 	return a.handler(), nil
 }
 
-// NewAuthenticatedHandlerWithRoles creates a handler with fine-grained token-to-role
-// mapping. Tokens map to a Role; endpoints require a minimum role to access.
 func NewAuthenticatedHandlerWithRoles(b *broker.Broker, tokens map[string]Role) http.Handler {
 	a := &API{broker: b, tokens: tokens}
 	return a.handler()
@@ -336,8 +338,8 @@ func (a *API) publish(w http.ResponseWriter, r *http.Request) {
 	if !decodeRequest(w, r, &request) {
 		return
 	}
-	if a.requireRequestID && request.RequestID == nil {
-		writeError(w, http.StatusBadRequest, "request_id is required for replicated publishes")
+	if a.requireRequestID && request.RequestID == nil && (request.ProducerID == nil || request.Sequence == nil) {
+		writeError(w, http.StatusBadRequest, "request_id or producer_id+sequence is required for replicated publishes")
 		return
 	}
 	if len(request.Key)+len(request.Value) > maxMessageBytes {
@@ -347,10 +349,12 @@ func (a *API) publish(w http.ResponseWriter, r *http.Request) {
 
 	var offset uint64
 	var err error
-	if request.RequestID == nil {
-		offset, err = a.broker.Publish(request.Topic, request.Key, request.Value)
-	} else {
+	if request.RequestID != nil {
 		offset, err = a.broker.PublishWithID(request.Topic, *request.RequestID, request.Key, request.Value)
+	} else if request.ProducerID != nil && request.Sequence != nil {
+		offset, err = a.broker.PublishWithProducer(request.Topic, *request.ProducerID, *request.Sequence, request.Key, request.Value)
+	} else {
+		offset, err = a.broker.Publish(request.Topic, request.Key, request.Value)
 	}
 	if err != nil {
 		writeBrokerError(w, err)
@@ -379,8 +383,8 @@ func (a *API) publishBatch(w http.ResponseWriter, r *http.Request) {
 	if !decodeRequest(w, r, &request) {
 		return
 	}
-	if a.requireRequestID && request.RequestID == nil {
-		writeError(w, http.StatusBadRequest, "request_id is required for replicated publishes")
+	if a.requireRequestID && request.RequestID == nil && (request.ProducerID == nil || request.Sequence == nil) {
+		writeError(w, http.StatusBadRequest, "request_id or producer_id+sequence is required for replicated publishes")
 		return
 	}
 	if len(request.Messages) == 0 || len(request.Messages) > maxBatchRecords {
@@ -399,10 +403,12 @@ func (a *API) publishBatch(w http.ResponseWriter, r *http.Request) {
 
 	var offsets []uint64
 	var err error
-	if request.RequestID == nil {
-		offsets, err = a.broker.PublishBatch(request.Topic, messages)
-	} else {
+	if request.RequestID != nil {
 		offsets, err = a.broker.PublishBatchWithID(request.Topic, *request.RequestID, messages)
+	} else if request.ProducerID != nil && request.Sequence != nil {
+		offsets, err = a.broker.PublishBatchWithProducer(request.Topic, *request.ProducerID, *request.Sequence, messages)
+	} else {
+		offsets, err = a.broker.PublishBatch(request.Topic, messages)
 	}
 	if err != nil {
 		writeBrokerError(w, err)

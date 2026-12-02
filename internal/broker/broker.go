@@ -47,7 +47,14 @@ var (
 	ErrReplicationUnavailable  = errors.New("replication is unavailable")
 	ErrBrokerUnavailable       = errors.New("broker is unavailable")
 	ErrBrokerClosed            = errors.New("broker is closed")
+	ErrProducerSequenceGap     = errors.New("producer sequence gap: expected next sequence")
 )
+
+type producerSequence struct {
+	sequence uint64
+	topic    string
+	offsets  []uint64
+}
 
 const maxBrokerBatchRecords = 1024
 const maxBrokerNameBytes = 255
@@ -126,17 +133,19 @@ type publishResult struct {
 }
 
 type publishRequest struct {
-	topic     string
-	requestID string
-	digest    [sha256.Size]byte
-	messages  []Message
-	singleMsg [1]Message
-	walBytes  int64
-	done      chan publishResponse
-	offsets   []uint64
-	alias     *publishRequest
-	err       error
-	accepted  bool
+	topic      string
+	requestID  string
+	producerID string
+	sequence   uint64
+	digest     [sha256.Size]byte
+	messages   []Message
+	singleMsg  [1]Message
+	walBytes   int64
+	done       chan publishResponse
+	offsets    []uint64
+	alias      *publishRequest
+	err        error
+	accepted   bool
 }
 
 var publishRequestPool = sync.Pool{
@@ -192,17 +201,18 @@ type Broker struct {
 	reaperStop         chan struct{}
 	reaperDone         chan struct{}
 	groupMembers       map[groupMemberKey]groupMember
+	producerSequences  map[string]producerSequence
 }
 
 func New() *Broker {
-	return &Broker{partitionCount: 1, groupMembers: make(map[groupMemberKey]groupMember)}
+	return &Broker{partitionCount: 1, groupMembers: make(map[groupMemberKey]groupMember), producerSequences: make(map[string]producerSequence)}
 }
 
 func NewWithPartitions(n int, maxAge time.Duration) *Broker {
 	if n < 1 {
 		n = 1
 	}
-	b := &Broker{partitionCount: n, maxAge: maxAge, groupMembers: make(map[groupMemberKey]groupMember)}
+	b := &Broker{partitionCount: n, maxAge: maxAge, groupMembers: make(map[groupMemberKey]groupMember), producerSequences: make(map[string]producerSequence)}
 	if maxAge > 0 {
 		b.reaperStop = make(chan struct{})
 		b.reaperDone = make(chan struct{})
@@ -270,6 +280,7 @@ func OpenWithOptions(dataDir string, options OpenOptions) (*Broker, error) {
 		partitionCount:    options.PartitionCount,
 		maxAge:            options.MaxAge,
 		groupMembers:      make(map[groupMemberKey]groupMember),
+		producerSequences: make(map[string]producerSequence),
 	}
 	snapshot, digest, fileSize, err := loadSnapshot(filepath.Join(dataDir, snapshotFileName))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -283,6 +294,7 @@ func OpenWithOptions(dataDir string, options OpenOptions) (*Broker, error) {
 		b.topics = state.topics
 		b.committed = state.committed
 		b.requests = state.requests
+		b.producerSequences = state.producerSequences
 		b.snapshotGeneration = snapshot.Generation
 		b.snapshotCheckpoint = snapshot.WALOffset
 		b.snapshotDigest = digest
@@ -909,6 +921,8 @@ func (b *Broker) Publish(topic string, key, value []byte) (uint64, error) {
 		req := publishRequestPool.Get().(*publishRequest)
 		req.topic = topic
 		req.requestID = ""
+		req.producerID = ""
+		req.sequence = 0
 		req.singleMsg[0] = Message{Key: key, Value: value}
 		req.messages = req.singleMsg[:]
 		req.walBytes = int64(walHeaderBytes + 2 + len(topic) + 24 + len(key) + len(value))
@@ -966,6 +980,71 @@ func (b *Broker) PublishBatchWithID(topic, requestID string, messages []Message)
 	return b.publishBatch(topic, requestID, messages)
 }
 
+func (b *Broker) PublishBatchWithProducer(topic, producerID string, sequence uint64, messages []Message) ([]uint64, error) {
+	if len(producerID) == 0 || len(producerID) > maxBrokerRequestIDBytes {
+		return nil, ErrInvalidRequestID
+	}
+	if sequence == 0 {
+		return nil, ErrProducerSequenceGap
+	}
+	return b.publishBatchWithProducer(topic, producerID, sequence, messages)
+}
+
+func (b *Broker) PublishWithProducer(topic, producerID string, sequence uint64, key, value []byte) (uint64, error) {
+	offsets, err := b.PublishBatchWithProducer(topic, producerID, sequence, []Message{{Key: key, Value: value}})
+	if err != nil {
+		return 0, err
+	}
+	return offsets[0], nil
+}
+
+func (b *Broker) publishBatchWithProducer(topic, producerID string, sequence uint64, messages []Message) ([]uint64, error) {
+	if !validName(topic) {
+		return nil, ErrInvalidTopic
+	}
+	if len(messages) == 0 {
+		return nil, ErrEmptyBatch
+	}
+	if len(messages) > maxBrokerBatchRecords {
+		return nil, ErrBatchTooLarge
+	}
+
+	digest := batchDigest(topic, messages)
+	if b.publishQueue != nil {
+		request := publishRequestPool.Get().(*publishRequest)
+		request.topic = topic
+		request.requestID = ""
+		request.producerID = producerID
+		request.sequence = sequence
+		request.digest = digest
+		request.messages = messages
+		request.offsets = nil
+		request.alias = nil
+		request.err = nil
+		request.accepted = false
+		if len(messages) == 1 {
+			request.singleMsg[0] = messages[0]
+			request.messages = request.singleMsg[:]
+		}
+		var walBytes int64
+		for _, m := range messages {
+			walBytes += int64(len(m.Key) + len(m.Value))
+		}
+		request.walBytes = walBytes
+
+		select {
+		case b.publishQueue <- request:
+		case <-b.publishDone:
+			publishRequestPool.Put(request)
+			return nil, ErrBrokerClosed
+		}
+		response := <-request.done
+		publishRequestPool.Put(request)
+		return response.offsets, response.err
+	}
+	return b.publishBatchImmediate(topic, "", messages, digest)
+}
+
 func (b *Broker) publishBatch(topic, requestID string, messages []Message) ([]uint64, error) {
 	if !validName(topic) {
 		return nil, ErrInvalidTopic
@@ -988,6 +1067,8 @@ func (b *Broker) publishBatch(topic, requestID string, messages []Message) ([]ui
 		request := publishRequestPool.Get().(*publishRequest)
 		request.topic = topic
 		request.requestID = requestID
+		request.producerID = ""
+		request.sequence = 0
 		request.digest = digest
 		request.messages = messages
 		request.walBytes = estimatePublishFrameSize(topic, requestID, messages)
@@ -1087,7 +1168,7 @@ func (b *Broker) publishBatchImmediate(topic, requestID string, messages []Messa
 		if requestID == "" {
 			err = b.wal.AppendBatch(topic, records)
 		} else {
-			err = b.wal.AppendIdempotentBatch(requestID, topic, records)
+			err = b.wal.AppendIdempotentBatch(requestID, topic, "", 0, records)
 		}
 		if err != nil {
 			return nil, err
@@ -1260,6 +1341,18 @@ func (b *Broker) processPublishGroup(requests []*publishRequest) {
 		}
 	}
 
+	for _, request := range owners {
+		if request.producerID != "" && request.sequence > 0 {
+			b.mu.Lock()
+			b.producerSequences[request.producerID] = producerSequence{
+				sequence: request.sequence,
+				topic:    request.topic,
+				offsets:  append([]uint64(nil), request.offsets...),
+			}
+			b.mu.Unlock()
+		}
+	}
+
 	needsReplication := false
 	for _, request := range requests {
 		if request.accepted && request.err == nil {
@@ -1293,6 +1386,7 @@ func (b *Broker) preparePublishGroup(requests []*publishRequest) ([]wal.Entry, [
 	owners := make([]*publishRequest, 0, len(requests))
 	ends := make(map[string]uint64)
 	var seenIDs map[string]*publishRequest
+	var seenSequences map[string]uint64
 
 	for _, request := range requests {
 		request.alias = nil
@@ -1330,6 +1424,40 @@ func (b *Broker) preparePublishGroup(requests []*publishRequest) ([]wal.Entry, [
 			}
 		}
 
+		if request.producerID != "" {
+			if seenSequences == nil {
+				seenSequences = make(map[string]uint64)
+			}
+			b.mu.RLock()
+			previous, exists := b.producerSequences[request.producerID]
+			b.mu.RUnlock()
+			lastSeq := uint64(0)
+			if exists {
+				lastSeq = previous.sequence
+			}
+			if seenSeq, ok := seenSequences[request.producerID]; ok && seenSeq > lastSeq {
+				lastSeq = seenSeq
+			}
+			if request.sequence == 0 {
+				request.err = ErrProducerSequenceGap
+				continue
+			}
+			if request.sequence <= lastSeq {
+				if exists && previous.topic == request.topic {
+					request.offsets = append([]uint64(nil), previous.offsets...)
+					request.accepted = true
+					continue
+				}
+				request.err = ErrIdempotencyConflict
+				continue
+			}
+			if request.sequence > lastSeq+1 {
+				request.err = ErrProducerSequenceGap
+				continue
+			}
+			seenSequences[request.producerID] = request.sequence
+		}
+
 		end, ok := ends[request.topic]
 		if !ok {
 			b.mu.RLock()
@@ -1363,7 +1491,7 @@ func (b *Broker) preparePublishGroup(requests []*publishRequest) ([]wal.Entry, [
 		var entry wal.Entry
 		switch {
 		case request.requestID != "":
-			entry = wal.Entry{Kind: wal.IdempotentBatchEntry, RequestID: request.requestID, Topic: request.topic, Records: records}
+			entry = wal.Entry{Kind: wal.IdempotentBatchEntry, RequestID: request.requestID, Topic: request.topic, ProducerID: request.producerID, Sequence: request.sequence, Records: records}
 			seenIDs[request.requestID] = request
 		case len(records) == 1:
 			entry = wal.Entry{Kind: wal.PublishEntry, Topic: request.topic, Record: records[0]}
@@ -1895,6 +2023,16 @@ func (b *Broker) applyEntry(entry wal.Entry) error {
 			topic:   entry.Topic,
 			digest:  batchDigest(entry.Topic, messages),
 			offsets: offsets,
+		}
+		if entry.ProducerID != "" {
+			if b.producerSequences == nil {
+				b.producerSequences = make(map[string]producerSequence)
+			}
+			b.producerSequences[entry.ProducerID] = producerSequence{
+				sequence: entry.Sequence,
+				topic:    entry.Topic,
+				offsets:  offsets,
+			}
 		}
 		b.mu.Unlock()
 		return nil

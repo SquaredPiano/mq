@@ -29,12 +29,13 @@ type SnapshotInfo struct {
 }
 
 type brokerSnapshot struct {
-	Version    uint16            `json:"version"`
-	Generation uint64            `json:"generation"`
-	WALOffset  int64             `json:"wal_offset"`
-	Topics     []topicSnapshot   `json:"topics"`
-	Groups     []groupSnapshot   `json:"groups"`
-	Requests   []requestSnapshot `json:"requests"`
+	Version           uint16                     `json:"version"`
+	Generation        uint64                     `json:"generation"`
+	WALOffset         int64                      `json:"wal_offset"`
+	Topics            []topicSnapshot            `json:"topics"`
+	Groups            []groupSnapshot            `json:"groups"`
+	Requests          []requestSnapshot          `json:"requests"`
+	ProducerSequences []producerSequenceSnapshot `json:"producer_sequences"`
 }
 
 type topicSnapshot struct {
@@ -55,6 +56,13 @@ type requestSnapshot struct {
 	Topic     string   `json:"topic"`
 	Digest    [32]byte `json:"digest"`
 	Offsets   []uint64 `json:"offsets"`
+}
+
+type producerSequenceSnapshot struct {
+	ProducerID string   `json:"producer_id"`
+	Sequence   uint64   `json:"sequence"`
+	Topic      string   `json:"topic"`
+	Offsets    []uint64 `json:"offsets"`
 }
 
 func (b *Broker) CreateSnapshot() (SnapshotInfo, error) {
@@ -164,13 +172,31 @@ func (b *Broker) captureSnapshot(generation uint64, walOffset int64) brokerSnaps
 			RequestID: requestID, Topic: result.topic, Digest: result.digest, Offsets: result.offsets,
 		})
 	}
+
+	producerKeys := make([]string, 0, len(b.producerSequences))
+	b.mu.RLock()
+	for producerID := range b.producerSequences {
+		producerKeys = append(producerKeys, producerID)
+	}
+	b.mu.RUnlock()
+	sort.Strings(producerKeys)
+	snapshot.ProducerSequences = make([]producerSequenceSnapshot, 0, len(producerKeys))
+	for _, producerID := range producerKeys {
+		b.mu.RLock()
+		seq := b.producerSequences[producerID]
+		b.mu.RUnlock()
+		snapshot.ProducerSequences = append(snapshot.ProducerSequences, producerSequenceSnapshot{
+			ProducerID: producerID, Sequence: seq.sequence, Topic: seq.topic, Offsets: seq.offsets,
+		})
+	}
 	return snapshot
 }
 
 type snapshotState struct {
-	topics    map[string]*messageLog.PartitionedLog
-	committed map[groupTopic]uint64
-	requests  map[string]publishResult
+	topics            map[string]*messageLog.PartitionedLog
+	committed         map[groupTopic]uint64
+	requests          map[string]publishResult
+	producerSequences map[string]producerSequence
 }
 
 func buildSnapshotState(snapshot brokerSnapshot) (*snapshotState, error) {
@@ -185,9 +211,10 @@ func buildSnapshotState(snapshot brokerSnapshot) (*snapshotState, error) {
 	}
 
 	state := &snapshotState{
-		topics:    make(map[string]*messageLog.PartitionedLog),
-		committed: make(map[groupTopic]uint64),
-		requests:  make(map[string]publishResult),
+		topics:            make(map[string]*messageLog.PartitionedLog),
+		committed:         make(map[groupTopic]uint64),
+		requests:          make(map[string]publishResult),
+		producerSequences: make(map[string]producerSequence),
 	}
 	for _, item := range snapshot.Topics {
 		if !validName(item.Name) {
@@ -243,6 +270,18 @@ func buildSnapshotState(snapshot brokerSnapshot) (*snapshotState, error) {
 		}
 		state.requests[item.RequestID] = publishResult{
 			topic: item.Topic, digest: item.Digest, offsets: item.Offsets,
+		}
+	}
+
+	for _, item := range snapshot.ProducerSequences {
+		if item.ProducerID == "" {
+			return nil, errors.New("invalid producer ID entry in snapshot")
+		}
+		if _, exists := state.producerSequences[item.ProducerID]; exists {
+			return nil, fmt.Errorf("duplicate producer sequence %q in snapshot", item.ProducerID)
+		}
+		state.producerSequences[item.ProducerID] = producerSequence{
+			sequence: item.Sequence, topic: item.Topic, offsets: item.Offsets,
 		}
 	}
 	return state, nil
