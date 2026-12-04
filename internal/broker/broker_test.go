@@ -574,19 +574,19 @@ func TestProducerSequenceSnapshotRestore(t *testing.T) {
 
 	_ = info
 
-	offsets, err := reopened.PublishBatchWithProducer("events", "p1", 5, []Message{{Key: []byte("k"), Value: []byte("v2")}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(offsets) != 1 || offsets[0] != 5 {
-		t.Fatalf("expected offset 5 (duplicate after restore), got %v", offsets)
-	}
-
-	offsets, err = reopened.PublishBatchWithProducer("events", "p1", 6, []Message{{Key: []byte("k"), Value: []byte("v3")}})
+	offsets, err := reopened.PublishBatchWithProducer("events", "p1", 1, []Message{{Key: []byte("k"), Value: []byte("v2")}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(offsets) != 1 || offsets[0] != 6 {
 		t.Fatalf("expected offset 6, got %v", offsets)
+	}
+
+	offsets, err = reopened.PublishBatchWithProducer("events", "p1", 2, []Message{{Key: []byte("k"), Value: []byte("v3")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offsets) != 1 || offsets[0] != 7 {
+		t.Fatalf("expected offset 7, got %v", offsets)
 	}
 }

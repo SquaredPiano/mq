@@ -75,14 +75,14 @@ func (b *Broker) CreateSnapshot() (SnapshotInfo, error) {
 	if b.unavailable != nil {
 		return SnapshotInfo{}, fmt.Errorf("%w: %v", ErrBrokerUnavailable, b.unavailable)
 	}
-	if b.wal == nil || b.dataDir == "" {
+	if b.partitionedWal == nil || b.dataDir == "" {
 		return SnapshotInfo{}, errors.New("snapshots require a persistent broker")
 	}
 	if b.snapshotGeneration == ^uint64(0) {
 		return SnapshotInfo{}, errors.New("snapshot generation is exhausted")
 	}
 
-	walOffset, err := b.wal.Size()
+	walOffset, err := b.partitionedWal.Size()
 	if err != nil {
 		return SnapshotInfo{}, fmt.Errorf("read WAL offset for snapshot: %w", err)
 	}
@@ -99,7 +99,7 @@ func (b *Broker) CreateSnapshot() (SnapshotInfo, error) {
 		return SnapshotInfo{}, err
 	}
 	if b.replicate == nil {
-		if err := b.wal.TrimPrefixTo(snapshot.WALOffset); err != nil {
+		if err := b.partitionedWal.TrimPrefixTo(snapshot.WALOffset); err != nil {
 			b.setUnavailableLocked(err)
 			return SnapshotInfo{}, fmt.Errorf("%w: trim WAL after snapshot: %v", ErrBrokerUnavailable, err)
 		}

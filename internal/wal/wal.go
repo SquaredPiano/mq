@@ -595,6 +595,20 @@ func (w *WAL) AppendGroupMember(group, topic, memberID string, action uint8, par
 	return w.appendFrameLocked(kindGroupMember, payload)
 }
 
+func (w *WAL) AppendEntry(entry Entry) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.readyLocked(); err != nil {
+		return err
+	}
+
+	kind, payload, err := encodeEntry(entry)
+	if err != nil {
+		return err
+	}
+	return w.appendFrameLocked(kind, payload)
+}
+
 func (w *WAL) AppendGroup(entries []Entry) error {
 	if len(entries) == 0 {
 		return nil

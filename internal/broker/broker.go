@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"hash/fnv"
 	"io"
 	"log"
 	"os"
@@ -66,6 +67,15 @@ const maxGroupCommitBytes = wal.MaxGroupCommitBytes
 const DefaultGroupCommitWindow = 200 * time.Microsecond
 
 const DefaultWALSegmentBytes = wal.DefaultSegmentBytes
+
+func partitionForKey(key []byte, partitionCount int) int {
+	if partitionCount == 1 || len(key) == 0 {
+		return 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write(key)
+	return int(h.Sum64() % uint64(partitionCount))
+}
 
 type OpenOptions struct {
 	GroupCommitWindow time.Duration
@@ -170,11 +180,10 @@ type Broker struct {
 	writeMu            sync.Mutex
 	publishSubmit      sync.Mutex
 	mu                 sync.RWMutex
-	walMu              sync.RWMutex
 	topics             map[string]*messageLog.PartitionedLog
 	committed          map[groupTopic]uint64
 	requests           map[string]publishResult
-	wal                *wal.WAL
+	partitionedWal     *wal.PartitionedWAL
 	segmentBytes       int64
 	dirLock            *dirlock.Lock
 	dataDir            string
@@ -287,32 +296,16 @@ func OpenWithOptions(dataDir string, options OpenOptions) (*Broker, error) {
 		return nil, errors.Join(err, lock.Close())
 	}
 	if snapshot != nil {
-		state, stateErr := buildSnapshotState(*snapshot)
-		if stateErr != nil {
-			return nil, errors.Join(fmt.Errorf("install broker snapshot: %w", stateErr), lock.Close())
-		}
-		b.topics = state.topics
-		b.committed = state.committed
-		b.requests = state.requests
-		b.producerSequences = state.producerSequences
 		b.snapshotGeneration = snapshot.Generation
 		b.snapshotCheckpoint = snapshot.WALOffset
 		b.snapshotDigest = digest
 		b.snapshotSize = fileSize
 	}
-	walPath := filepath.Join(dataDir, "wal.log")
-	store, err := wal.OpenAndReplayFrom(walPath, options.WALSegmentBytes, b.snapshotCheckpoint, b.applyEntry)
-	if errors.Is(err, wal.ErrCheckpointExceedsStream) {
-		resetErr := wal.PrepareFreshStream(walPath, b.snapshotCheckpoint)
-		if resetErr == nil {
-			store, resetErr = wal.OpenAndReplayFrom(walPath, options.WALSegmentBytes, b.snapshotCheckpoint, b.applyEntry)
-		}
-		err = errors.Join(err, resetErr)
-	}
+	partitionedWal, err := wal.OpenPartitioned(dataDir, options.PartitionCount, options.WALSegmentBytes, b.applyEntry)
 	if err != nil {
 		return nil, errors.Join(err, lock.Close())
 	}
-	b.wal = store
+	b.partitionedWal = partitionedWal
 	b.publishQueue = make(chan *publishRequest, publishQueueCapacity)
 	b.publishDone = make(chan struct{})
 	b.acceptPublish = true
@@ -424,8 +417,8 @@ func (b *Broker) Close() error {
 		return b.closeErr
 	}
 	b.closed = true
-	if b.wal != nil {
-		b.closeErr = errors.Join(b.closeErr, b.wal.Close())
+	if b.partitionedWal != nil {
+		b.closeErr = errors.Join(b.closeErr, b.partitionedWal.Close())
 	}
 	if b.dirLock != nil {
 		b.closeErr = errors.Join(b.closeErr, b.dirLock.Close())
@@ -485,7 +478,7 @@ func (b *Broker) SetReadOnly() error {
 	if b.closing || b.closed {
 		return ErrBrokerClosed
 	}
-	if b.wal == nil || b.dataDir == "" {
+	if b.partitionedWal == nil || b.dataDir == "" {
 		return errors.New("a follower requires a persistent broker")
 	}
 	data, err := os.ReadFile(filepath.Join(b.dataDir, "replication.epoch"))
@@ -530,10 +523,10 @@ func (b *Broker) AdvanceLeaderEpoch(epoch uint64, expectedOffset int64, expected
 	if epoch == b.epoch {
 		return nil
 	}
-	if b.wal == nil {
+	if b.partitionedWal == nil {
 		return errors.New("WAL replication requires a persistent broker")
 	}
-	currentOffset, err := b.wal.Size()
+	currentOffset, err := b.partitionedWal.Size()
 	if err != nil {
 		b.setUnavailableLocked(err)
 		return fmt.Errorf("%w: read follower WAL before fencing: %v", ErrBrokerUnavailable, err)
@@ -541,7 +534,7 @@ func (b *Broker) AdvanceLeaderEpoch(epoch uint64, expectedOffset int64, expected
 	if currentOffset != expectedOffset {
 		return fmt.Errorf("%w: observed byte %d, current byte %d", ErrReplicationStateChanged, expectedOffset, currentOffset)
 	}
-	currentHash, err := b.wal.HashPrefix(currentOffset)
+	currentHash, err := b.partitionedWal.HashPrefix(currentOffset)
 	if err != nil {
 		b.setUnavailableLocked(err)
 		return fmt.Errorf("%w: hash follower WAL before fencing: %v", ErrBrokerUnavailable, err)
@@ -624,18 +617,12 @@ func (b *Broker) PartitionCount(topic string) int {
 	return b.partitionCount
 }
 
-func (b *Broker) currentWAL() *wal.WAL {
-	b.walMu.RLock()
-	defer b.walMu.RUnlock()
-	return b.wal
+func (b *Broker) currentWAL() *wal.PartitionedWAL {
+	return b.partitionedWal
 }
 
 func (b *Broker) WALBase() int64 {
-	current := b.currentWAL()
-	if current == nil {
-		return 0
-	}
-	return current.Base()
+	return 0
 }
 
 func (b *Broker) WALSize() (int64, error) {
@@ -679,15 +666,15 @@ func (b *Broker) WALReplicationStatus() (int64, [sha256.Size]byte, uint64, error
 	if b.unavailable != nil {
 		return 0, emptyHash, 0, fmt.Errorf("%w: %v", ErrBrokerUnavailable, b.unavailable)
 	}
-	if b.wal == nil {
+	if b.partitionedWal == nil {
 		return 0, emptyHash, 0, errors.New("WAL replication requires a persistent broker")
 	}
-	offset, err := b.wal.Size()
+	offset, err := b.partitionedWal.Size()
 	if err != nil {
 		b.setUnavailableLocked(err)
 		return 0, emptyHash, 0, err
 	}
-	hash, err := b.wal.HashPrefix(offset)
+	hash, err := b.partitionedWal.HashPrefix(offset)
 	if err != nil {
 		b.setUnavailableLocked(err)
 		return 0, emptyHash, 0, err
@@ -731,10 +718,10 @@ func (b *Broker) ReplicateWALFrames(offset int64, epoch uint64, data []byte) err
 	if b.unavailable != nil {
 		return fmt.Errorf("%w: %v", ErrBrokerUnavailable, b.unavailable)
 	}
-	if b.wal == nil {
+	if b.partitionedWal == nil {
 		return errors.New("WAL replication requires a persistent broker")
 	}
-	entries, err := b.wal.AppendFramesChecked(offset, data, b.validateReplicatedEntries)
+	entries, err := b.partitionedWal.AppendFramesChecked(offset, data, b.validateReplicatedEntries)
 	if err != nil {
 		if errors.Is(err, wal.ErrUnavailable) {
 			b.setUnavailableLocked(err)
@@ -1163,15 +1150,12 @@ func (b *Broker) publishBatchImmediate(topic, requestID string, messages []Messa
 		}
 		return offsets, nil
 	}
-	if b.wal != nil {
-		var err error
-		if requestID == "" {
-			err = b.wal.AppendBatch(topic, records)
-		} else {
-			err = b.wal.AppendIdempotentBatch(requestID, topic, "", 0, records)
-		}
-		if err != nil {
-			return nil, err
+	if b.partitionedWal != nil {
+		for _, record := range records {
+			p := partitionForKey(record.Key, b.partitionCount)
+			if err := b.partitionedWal.AppendPublish(p, topic, record); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if topicLog == nil {
@@ -1308,7 +1292,7 @@ func (b *Broker) processPublishGroup(requests []*publishRequest) {
 		if len(entries) == 0 {
 			break
 		}
-		if err := b.wal.AppendGroup(entries); err != nil {
+		if err := b.partitionedWal.AppendGroup(entries); err != nil {
 			var encodingErr *wal.EntryEncodingError
 			if errors.As(err, &encodingErr) && encodingErr.Index >= 0 && encodingErr.Index < len(owners) {
 				owners[encodingErr.Index].err = encodingErr.Err
@@ -1488,17 +1472,19 @@ func (b *Broker) preparePublishGroup(requests []*publishRequest) ([]wal.Entry, [
 		request.accepted = true
 		ends[request.topic] = end + count
 
-		var entry wal.Entry
-		switch {
-		case request.requestID != "":
-			entry = wal.Entry{Kind: wal.IdempotentBatchEntry, RequestID: request.requestID, Topic: request.topic, ProducerID: request.producerID, Sequence: request.sequence, Records: records}
-			seenIDs[request.requestID] = request
-		case len(records) == 1:
-			entry = wal.Entry{Kind: wal.PublishEntry, Topic: request.topic, Record: records[0]}
-		default:
-			entry = wal.Entry{Kind: wal.BatchEntry, Topic: request.topic, Records: records}
+		for _, record := range records {
+			entries = append(entries, wal.Entry{
+				Kind:       wal.PublishEntry,
+				Topic:      request.topic,
+				RequestID:  request.requestID,
+				ProducerID: request.producerID,
+				Sequence:   request.sequence,
+				Record:     record,
+			})
 		}
-		entries = append(entries, entry)
+		if request.requestID != "" {
+			seenIDs[request.requestID] = request
+		}
 		owners = append(owners, request)
 	}
 	return entries, owners
@@ -1662,8 +1648,8 @@ func (b *Broker) Commit(group, topic string, nextOffset uint64) error {
 		}}); err != nil {
 			return err
 		}
-	} else if b.wal != nil {
-		if err := b.wal.AppendCommit(group, topic, nextOffset); err != nil {
+	} else if b.partitionedWal != nil {
+		if err := b.partitionedWal.AppendCommit(group, topic, nextOffset); err != nil {
 			return err
 		}
 	}
@@ -1716,8 +1702,8 @@ func (b *Broker) GroupJoin(group, topic string, partitions uint8) (groupMember, 
 		if err := b.propose([]wal.Entry{entry}); err != nil {
 			return groupMember{}, err
 		}
-	} else if b.wal != nil {
-		if err := b.wal.AppendGroupMember(group, topic, id, wal.MemberActionJoin, partitions); err != nil {
+	} else if b.partitionedWal != nil {
+		if err := b.partitionedWal.AppendGroupMember(group, topic, id, wal.MemberActionJoin, partitions); err != nil {
 			return groupMember{}, err
 		}
 	}
@@ -1758,8 +1744,8 @@ func (b *Broker) GroupHeartbeat(group, topic, memberID string, partitions uint8)
 		if err := b.propose([]wal.Entry{entry}); err != nil {
 			return groupMember{}, err
 		}
-	} else if b.wal != nil {
-		if err := b.wal.AppendGroupMember(group, topic, memberID, wal.MemberActionHeartbeat, partitions); err != nil {
+	} else if b.partitionedWal != nil {
+		if err := b.partitionedWal.AppendGroupMember(group, topic, memberID, wal.MemberActionHeartbeat, partitions); err != nil {
 			return groupMember{}, err
 		}
 	}
@@ -1803,8 +1789,8 @@ func (b *Broker) GroupLeave(group, topic, memberID string, partitions uint8) err
 		if err := b.propose([]wal.Entry{entry}); err != nil {
 			return err
 		}
-	} else if b.wal != nil {
-		if err := b.wal.AppendGroupMember(group, topic, memberID, wal.MemberActionLeave, partitions); err != nil {
+	} else if b.partitionedWal != nil {
+		if err := b.partitionedWal.AppendGroupMember(group, topic, memberID, wal.MemberActionLeave, partitions); err != nil {
 			return err
 		}
 	}
@@ -1959,8 +1945,8 @@ func (b *Broker) RetainFrom(topic string, startOffset uint64) error {
 		}}); err != nil {
 			return err
 		}
-	} else if startOffset > currentStart && b.wal != nil {
-		if err := b.wal.AppendRetention(topic, startOffset); err != nil {
+	} else if startOffset > currentStart && b.partitionedWal != nil {
+		if err := b.partitionedWal.AppendRetention(topic, startOffset); err != nil {
 			if errors.Is(err, wal.ErrUnavailable) {
 				b.setUnavailableLocked(err)
 				return fmt.Errorf("%w: persist retention start: %v", ErrBrokerUnavailable, err)
@@ -1985,7 +1971,22 @@ func (b *Broker) applyEntry(entry wal.Entry) error {
 			return ErrInvalidTopic
 		}
 		topicLog := b.topicForAppend(entry.Topic)
-		return topicLog.AppendRecord(entry.Record)
+		if err := topicLog.AppendRecord(entry.Record); err != nil {
+			return err
+		}
+		if entry.RequestID != "" {
+			b.mu.Lock()
+			if b.requests == nil {
+				b.requests = make(map[string]publishResult)
+			}
+			b.requests[entry.RequestID] = publishResult{
+				topic:   entry.Topic,
+				digest:  batchDigest(entry.Topic, []Message{{Key: entry.Record.Key, Value: entry.Record.Value}}),
+				offsets: []uint64{entry.Record.Offset},
+			}
+			b.mu.Unlock()
+		}
+		return nil
 	case wal.BatchEntry:
 		if !validName(entry.Topic) {
 			return ErrInvalidTopic
