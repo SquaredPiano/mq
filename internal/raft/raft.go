@@ -31,6 +31,7 @@ type MembershipCommand struct {
 	Version uint16   `json:"version"`
 	Kind    uint8    `json:"kind"`
 	Spec    PeerSpec `json:"spec"`
+	Voters  []bool   `json:"voters,omitempty"`
 }
 
 const membershipMagic = "mq-raft-membership:"
@@ -39,6 +40,8 @@ const (
 	MemberAddNode     = uint8(1)
 	MemberRemoveNode  = uint8(2)
 	MemberPromoteNode = uint8(3)
+	MemberJointConfig = uint8(4) // propose joint config (old + new voters)
+	MemberNewConfig   = uint8(5) // commit new config after joint phase
 )
 
 func encodeMembershipCommand(cmd MembershipCommand) []byte {
@@ -66,6 +69,18 @@ func decodeMembershipCommand(data []byte) (*MembershipCommand, bool) {
 type Entry struct {
 	Term    uint64
 	Command []byte
+}
+
+type PreVoteArgs struct {
+	Term         uint64
+	CandidateID  int
+	LastLogIndex uint64
+	LastLogTerm  uint64
+}
+
+type PreVoteReply struct {
+	Term        uint64
+	VoteGranted bool
 }
 
 type RequestVoteArgs struct {
@@ -109,6 +124,7 @@ type AppendEntriesReply struct {
 }
 
 type Peer interface {
+	PreVote(args PreVoteArgs) PreVoteReply
 	RequestVote(args RequestVoteArgs) RequestVoteReply
 	AppendEntries(args AppendEntriesArgs) AppendEntriesReply
 	InstallSnapshot(args InstallSnapshotArgs) InstallSnapshotReply
@@ -146,7 +162,7 @@ type Config struct {
 
 	SnapshotThreshold uint64
 	Learner           bool
-	PeerFactory      func(PeerSpec) (Peer, error)
+	PeerFactory       func(PeerSpec) (Peer, error)
 }
 
 type Node struct {
@@ -169,13 +185,17 @@ type Node struct {
 	nextIndex     []uint64
 	matchIndex    []uint64
 
-	stop        chan struct{}
-	done        chan struct{}
-	stopOnce    sync.Once
+	stop     chan struct{}
+	done     chan struct{}
+	stopOnce sync.Once
 
 	voter             []bool
 	leaderID          int
 	membershipPending bool
+	preVoteGranted    int
+	configVersion     uint64
+	jointConfig       bool
+	jointVoters       []bool
 
 	fatalErr    error
 	ticks       uint64
@@ -220,20 +240,21 @@ func New(cfg Config, peers []Peer, fsm FSM) (*Node, error) {
 		return nil, err
 	}
 	n := &Node{
-		cfg:         cfg,
-		peers:       peers,
-		fsm:         fsm,
-		storage:     cfg.Storage,
-		term:        term,
-		votedFor:    votedFor,
-		log:         entries,
-		nextIndex:   make([]uint64, len(peers)),
-		matchIndex:  make([]uint64, len(peers)),
-		voter:       make([]bool, len(peers)),
-		stop:        make(chan struct{}),
-		done:        make(chan struct{}),
-		heartbeatAt: 0,
-		leaderID:    -1,
+		cfg:            cfg,
+		peers:          peers,
+		fsm:            fsm,
+		storage:        cfg.Storage,
+		term:           term,
+		votedFor:       votedFor,
+		log:            entries,
+		nextIndex:      make([]uint64, len(peers)),
+		matchIndex:     make([]uint64, len(peers)),
+		voter:          make([]bool, len(peers)),
+		stop:           make(chan struct{}),
+		done:           make(chan struct{}),
+		heartbeatAt:    0,
+		leaderID:       -1,
+		preVoteGranted: -1,
 	}
 	n.voter = make([]bool, len(peers))
 	for i := range n.voter {
@@ -242,6 +263,10 @@ func New(cfg Config, peers []Peer, fsm FSM) (*Node, error) {
 	if cfg.Learner {
 		n.voter[cfg.Self] = false
 	}
+	n.configVersion = 1
+	n.jointConfig = false
+	n.jointVoters = make([]bool, len(n.voter))
+	copy(n.jointVoters, n.voter)
 	n.loadMembershipLocked()
 	n.loadSnapshotLocked()
 	n.resetElectionDeadlineLocked()
@@ -255,8 +280,10 @@ func (n *Node) loadMembershipLocked() {
 	}
 	peers := make([]Peer, len(memberSnap.Peers))
 	voter := make([]bool, len(memberSnap.Peers))
+	jointVoters := make([]bool, len(memberSnap.Peers))
 	for i := range memberSnap.Peers {
 		voter[i] = i < len(memberSnap.Voter) && memberSnap.Voter[i]
+		jointVoters[i] = i < len(memberSnap.JointVoters) && memberSnap.JointVoters[i]
 		if i == n.cfg.Self || memberSnap.Peers[i].URL == "" {
 			continue
 		}
@@ -270,6 +297,11 @@ func (n *Node) loadMembershipLocked() {
 	}
 	n.peers = peers
 	n.voter = voter
+	n.jointVoters = jointVoters
+	n.jointConfig = memberSnap.JointConfig
+	if memberSnap.ConfigVersion > 0 {
+		n.configVersion = memberSnap.ConfigVersion
+	}
 	n.nextIndex = make([]uint64, len(peers))
 	n.matchIndex = make([]uint64, len(peers))
 	for i, peer := range n.peers {
@@ -396,6 +428,7 @@ func (n *Node) stepdownLocked(term uint64) {
 		n.votedFor = -1
 	}
 	n.role = Follower
+	n.preVoteGranted = -1
 	n.resetElectionDeadlineLocked()
 }
 
@@ -442,6 +475,23 @@ func min(a, b uint64) uint64 {
 }
 
 func (n *Node) quorum() uint64 {
+	if n.jointConfig {
+		// Joint consensus: need majority of old voters AND majority of new voters.
+		oldVoters := 0
+		newVoters := 0
+		for i := 0; i < len(n.voter) && i < len(n.jointVoters); i++ {
+			if i >= len(n.peers) {
+				break
+			}
+			if n.voter[i] {
+				oldVoters++
+			}
+			if n.jointVoters[i] {
+				newVoters++
+			}
+		}
+		return uint64(oldVoters/2+1) + uint64(newVoters/2+1)
+	}
 	voters := 0
 	for i, voting := range n.voter {
 		if i >= len(n.peers) {
@@ -487,6 +537,32 @@ func (n *Node) RequestVote(args RequestVoteArgs) RequestVoteReply {
 		return RequestVoteReply{Term: n.term, VoteGranted: true}
 	}
 	return RequestVoteReply{Term: n.term, VoteGranted: false}
+}
+
+func (n *Node) PreVote(args PreVoteArgs) PreVoteReply {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.fatalErr != nil {
+		return PreVoteReply{}
+	}
+	if args.Term > n.term {
+		return PreVoteReply{Term: n.term, VoteGranted: false}
+	}
+	if args.Term < n.term {
+		return PreVoteReply{Term: n.term, VoteGranted: false}
+	}
+	if n.cfg.Self < len(n.voter) && !n.voter[n.cfg.Self] {
+		return PreVoteReply{Term: n.term, VoteGranted: false}
+	}
+	if args.CandidateID < len(n.voter) && !n.voter[args.CandidateID] {
+		return PreVoteReply{Term: n.term, VoteGranted: false}
+	}
+	upToDate := args.LastLogTerm > n.lastTermLocked() || (args.LastLogTerm == n.lastTermLocked() && args.LastLogIndex >= n.lastIndexLocked())
+	if n.preVoteGranted == args.CandidateID || (n.preVoteGranted == -1 && upToDate) {
+		n.preVoteGranted = args.CandidateID
+		return PreVoteReply{Term: n.term, VoteGranted: true}
+	}
+	return PreVoteReply{Term: n.term, VoteGranted: false}
 }
 
 func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
@@ -682,22 +758,63 @@ func (n *Node) broadcastAppendEntriesLocked() {
 			if n.logTermAtLocked(c) != n.term {
 				continue
 			}
-			matchCount := uint64(1)
-			for j, otherPeer := range n.peers {
-				if otherPeer == nil || j == n.cfg.Self {
-					continue
+			if n.jointConfig {
+				// Joint consensus: need majority of old voters AND majority of new voters.
+				oldMatch := uint64(0)
+				newMatch := uint64(0)
+				if n.cfg.Self < len(n.voter) && n.voter[n.cfg.Self] {
+					oldMatch++
 				}
-				if j < len(n.voter) && !n.voter[j] {
-					continue
+				if n.cfg.Self < len(n.jointVoters) && n.jointVoters[n.cfg.Self] {
+					newMatch++
 				}
-				if n.matchIndex[j] >= c {
-					matchCount++
+				for j, otherPeer := range n.peers {
+					if otherPeer == nil || j == n.cfg.Self {
+						continue
+					}
+					if n.matchIndex[j] < c {
+						continue
+					}
+					if j < len(n.voter) && n.voter[j] {
+						oldMatch++
+					}
+					if j < len(n.jointVoters) && n.jointVoters[j] {
+						newMatch++
+					}
 				}
-			}
-			if matchCount >= n.quorum() {
-				v = c
-				advanced = true
-				break
+				oldVoters := 0
+				newVoters := 0
+				for i := 0; i < len(n.peers); i++ {
+					if i < len(n.voter) && n.voter[i] {
+						oldVoters++
+					}
+					if i < len(n.jointVoters) && n.jointVoters[i] {
+						newVoters++
+					}
+				}
+				if oldMatch >= uint64(oldVoters/2+1) && newMatch >= uint64(newVoters/2+1) {
+					v = c
+					advanced = true
+					break
+				}
+			} else {
+				matchCount := uint64(1)
+				for j, otherPeer := range n.peers {
+					if otherPeer == nil || j == n.cfg.Self {
+						continue
+					}
+					if j < len(n.voter) && !n.voter[j] {
+						continue
+					}
+					if n.matchIndex[j] >= c {
+						matchCount++
+					}
+				}
+				if matchCount >= n.quorum() {
+					v = c
+					advanced = true
+					break
+				}
 			}
 		}
 		if advanced {
@@ -715,13 +832,68 @@ func (n *Node) startElectionLocked() {
 		return
 	}
 	n.term++
+	if err := n.storage.SaveMeta(n.term, -1); err != nil {
+		n.haltLocked(err)
+		return
+	}
+	n.votedFor = -1
+	n.role = Candidate
+	n.preVoteGranted = -1
+	n.resetElectionDeadlineLocked()
+
+	// Phase 1: Pre-vote. Probe whether this candidate could win an election
+	// without disrupting the cluster (no state changes on voters).
+	preVoteArgs := PreVoteArgs{
+		Term:         n.term,
+		CandidateID:  n.cfg.Self,
+		LastLogIndex: n.lastIndexLocked(),
+		LastLogTerm:  n.lastTermLocked(),
+	}
+	peerSnapshot := append([]Peer(nil), n.peers...)
+	voterSnapshot := append([]bool(nil), n.voter...)
+	n.mu.Unlock()
+	preVotes := uint64(1) // self pre-vote
+	preVoteWon := preVotes >= n.quorum()
+	for i, peer := range peerSnapshot {
+		if peer == nil || i == n.cfg.Self {
+			continue
+		}
+		if i < len(voterSnapshot) && !voterSnapshot[i] {
+			continue
+		}
+		reply := peer.PreVote(preVoteArgs)
+		n.mu.Lock()
+		if reply.Term > n.term {
+			n.stepdownLocked(reply.Term)
+			return
+		}
+		if n.role == Candidate && n.term == preVoteArgs.Term && reply.VoteGranted {
+			preVotes++
+			if preVotes >= n.quorum() {
+				preVoteWon = true
+				n.mu.Unlock()
+				break
+			}
+		}
+		n.mu.Unlock()
+	}
+
+	if !preVoteWon {
+		n.mu.Lock()
+		if n.role == Candidate && n.term == preVoteArgs.Term {
+			n.stepdownLocked(n.term)
+		}
+		return
+	}
+
+	// Phase 2: Real RequestVote. Pre-vote succeeded, so proceed with the
+	// actual election. Save votedFor to prevent double-voting in this term.
+	n.mu.Lock()
+	n.votedFor = n.cfg.Self
 	if err := n.storage.SaveMeta(n.term, n.cfg.Self); err != nil {
 		n.haltLocked(err)
 		return
 	}
-	n.votedFor = n.cfg.Self
-	n.role = Candidate
-	n.resetElectionDeadlineLocked()
 	argsList := make([]RequestVoteArgs, len(n.peers))
 	for i, peer := range n.peers {
 		if peer == nil || i == n.cfg.Self {
@@ -737,8 +909,8 @@ func (n *Node) startElectionLocked() {
 			LastLogTerm:  n.lastTermLocked(),
 		}
 	}
-	peerSnapshot := append([]Peer(nil), n.peers...)
-	voterSnapshot := append([]bool(nil), n.voter...)
+	peerSnapshot = append([]Peer(nil), n.peers...)
+	voterSnapshot = append([]bool(nil), n.voter...)
 	n.mu.Unlock()
 	votes := uint64(1)
 	for i, peer := range peerSnapshot {
@@ -753,7 +925,6 @@ func (n *Node) startElectionLocked() {
 		n.mu.Lock()
 		if reply.Term > n.term {
 			n.stepdownLocked(reply.Term)
-			n.mu.Unlock()
 			return
 		}
 		if n.role == Candidate && n.term == args.Term && reply.VoteGranted {
@@ -767,8 +938,9 @@ func (n *Node) startElectionLocked() {
 	}
 	n.mu.Lock()
 	if n.role == Candidate && votes >= n.quorum() {
-		n.becomeLeaderLocked()
+		n.becomeLeaderLocked() // ends with lock held via broadcastAppendEntriesLocked
 	}
+	// Lock is held on return; Tick()'s deferred unlock releases it.
 }
 
 func (n *Node) becomeLeaderLocked() {
@@ -864,6 +1036,46 @@ func (n *Node) applyMembershipLocked(cmd MembershipCommand) {
 		if cmd.Spec.Index < len(n.voter) {
 			n.voter[cmd.Spec.Index] = true
 		}
+	case MemberJointConfig:
+		// Joint phase: add the new peer as a joint voter (both old and new
+		// configs can vote during joint). The jointVoters snapshot captures
+		// the new voter set.
+		if cmd.Spec.Index == n.cfg.Self {
+			n.haltLocked(errors.New("cannot add self as joint member"))
+			return
+		}
+		for len(n.peers) <= cmd.Spec.Index {
+			n.peers = append(n.peers, nil)
+			n.voter = append(n.voter, false)
+			n.nextIndex = append(n.nextIndex, 0)
+			n.matchIndex = append(n.matchIndex, 0)
+			n.jointVoters = append(n.jointVoters, false)
+		}
+		if n.cfg.PeerFactory != nil && cmd.Spec.Index != n.cfg.Self {
+			peer, err := n.cfg.PeerFactory(cmd.Spec)
+			if err == nil && peer != nil {
+				n.peers[cmd.Spec.Index] = peer
+			}
+		}
+		if cmd.Spec.Index < len(n.jointVoters) {
+			n.jointVoters[cmd.Spec.Index] = true
+		}
+		if len(cmd.Voters) == len(n.peers) {
+			copy(n.jointVoters, cmd.Voters)
+		}
+		n.jointConfig = true
+		n.configVersion++
+	case MemberNewConfig:
+		// Commit joint config: transition to new voter set.
+		if !n.jointConfig {
+			n.haltLocked(errors.New("new config received without joint phase"))
+			return
+		}
+		if len(cmd.Voters) == len(n.peers) {
+			copy(n.voter, cmd.Voters)
+		}
+		n.jointConfig = false
+		n.configVersion++
 	}
 }
 
@@ -877,22 +1089,48 @@ func (n *Node) persistMembershipLocked() {
 	}
 	v := make([]bool, len(n.voter))
 	copy(v, n.voter)
-	_ = n.storage.WriteMembershipSnap(MembershipSnap{Peers: specs, Voter: v})
+	jv := make([]bool, len(n.jointVoters))
+	copy(jv, n.jointVoters)
+	_ = n.storage.WriteMembershipSnap(MembershipSnap{
+		Peers:         specs,
+		Voter:         v,
+		JointVoters:   jv,
+		JointConfig:   n.jointConfig,
+		ConfigVersion: n.configVersion,
+	})
 }
 
 func (n *Node) AddNode(spec PeerSpec) (uint64, error) {
-	return n.proposeMembership(MemberAddNode, spec)
+	return n.proposeMembership(MemberAddNode, spec, nil)
 }
 
 func (n *Node) RemoveNode(spec PeerSpec) (uint64, error) {
-	return n.proposeMembership(MemberRemoveNode, spec)
+	return n.proposeMembership(MemberRemoveNode, spec, nil)
 }
 
 func (n *Node) PromoteNode(spec PeerSpec) (uint64, error) {
-	return n.proposeMembership(MemberPromoteNode, spec)
+	return n.proposeMembership(MemberPromoteNode, spec, nil)
 }
 
-func (n *Node) proposeMembership(kind uint8, spec PeerSpec) (uint64, error) {
+// AddJointNode proposes a joint config that adds the given peer as a joint
+// voter. Both the old and new configs must agree during the joint phase.
+// After AddJointNode succeeds, call CommitNewConfig to finalize the change.
+func (n *Node) AddJointNode(spec PeerSpec) (uint64, error) {
+	return n.proposeMembership(MemberJointConfig, spec, nil)
+}
+
+// CommitNewConfig finalizes a joint config phase, transitioning to the new
+// voter set recorded by the preceding AddJointNode calls.
+func (n *Node) CommitNewConfig(spec PeerSpec) (uint64, error) {
+	if !n.jointConfig {
+		return 0, errors.New("not in joint config phase")
+	}
+	voters := make([]bool, len(n.jointVoters))
+	copy(voters, n.jointVoters)
+	return n.proposeMembership(MemberNewConfig, spec, voters)
+}
+
+func (n *Node) proposeMembership(kind uint8, spec PeerSpec, voters []bool) (uint64, error) {
 	n.mu.Lock()
 	if n.fatalErr != nil {
 		n.mu.Unlock()
@@ -906,7 +1144,17 @@ func (n *Node) proposeMembership(kind uint8, spec PeerSpec) (uint64, error) {
 		n.mu.Unlock()
 		return 0, errors.New("a membership change is already in flight")
 	}
-	if spec.Index == 0 && spec.URL == "" {
+	// During joint config phase, only MemberNewConfig is allowed to commit
+	// the transition. Single node changes must wait for joint to complete.
+	if n.jointConfig && kind != MemberNewConfig {
+		n.mu.Unlock()
+		return 0, errors.New("membership change not allowed during joint config phase")
+	}
+	if !n.jointConfig && (kind == MemberJointConfig || kind == MemberNewConfig) {
+		n.mu.Unlock()
+		return 0, errors.New("joint config kinds can only be used during joint phase")
+	}
+	if spec.Index == 0 && spec.URL == "" && kind != MemberNewConfig {
 		n.mu.Unlock()
 		return 0, errors.New("add-node requires url")
 	}
@@ -921,7 +1169,12 @@ func (n *Node) proposeMembership(kind uint8, spec PeerSpec) (uint64, error) {
 			}
 		}
 	}
-	command := encodeMembershipCommand(MembershipCommand{Version: 1, Kind: kind, Spec: spec})
+	cmd := MembershipCommand{Version: 1, Kind: kind, Spec: spec}
+	if voters != nil {
+		cmd.Voters = make([]bool, len(voters))
+		copy(cmd.Voters, voters)
+	}
+	command := encodeMembershipCommand(cmd)
 	entry := Entry{Term: n.term, Command: command}
 	if err := n.storage.Append(entry, uint64(len(n.log))+1); err != nil {
 		n.haltLocked(err)

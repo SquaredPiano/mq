@@ -133,6 +133,13 @@ type flakyPeer struct {
 	drop bool
 }
 
+func (p *flakyPeer) PreVote(args PreVoteArgs) PreVoteReply {
+	if p.drop {
+		return PreVoteReply{Term: args.Term, VoteGranted: false}
+	}
+	return p.node.PreVote(args)
+}
+
 func (p *flakyPeer) PeerURL() string { return "" }
 
 func (p *flakyPeer) RequestVote(args RequestVoteArgs) RequestVoteReply {
@@ -335,4 +342,86 @@ func TestSingleNodeClusterPublishesThroughRaft(t *testing.T) {
 	if n := nodes[0].CommitIndex(); n == 0 {
 		t.Fatalf("commit index = 0, want at least 1")
 	}
+}
+
+func TestPreVoteIsolatedNodeCannotDisrupt(t *testing.T) {
+	nodes := newCluster(t, 3)
+	tickClusterN(t, nodes, 30)
+	leader := findsLeader(nodes)
+	if leader == -1 {
+		t.Fatal("no leader")
+	}
+
+	// Isolate node 0: node 0's messages to nodes 1 and 2 are dropped,
+	// but nodes 1 and 2 can still talk to each other directly.
+	for i := 0; i < 3; i++ {
+		peers := make([]Peer, 3)
+		for j := 0; j < 3; j++ {
+			if i == j {
+				continue
+			}
+			if i == 0 {
+				// Node 0's outgoing messages to 1 and 2 are dropped
+				peers[j] = &dropAllPeer{node: nodes[j]}
+			} else if j == 0 {
+				// Others can still send to node 0 directly (responses come back)
+				peers[j] = nodes[j]
+			} else {
+				peers[j] = nodes[j]
+			}
+		}
+		if err := nodes[i].SetPeers(peers); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Node 0 should never become leader despite repeated election timeouts
+	for round := 0; round < 100; round++ {
+		nodes[0].Tick()
+	}
+	if nodes[0].StateRole() == Leader {
+		t.Fatal("isolated node became leader despite pre-vote")
+	}
+
+	// Nodes 1 and 2 should still be able to elect a leader
+	leader2 := -1
+	for round := 0; round < 100; round++ {
+		nodes[1].Tick()
+		nodes[2].Tick()
+		if nodes[1].StateRole() == Leader {
+			leader2 = 1
+			break
+		}
+		if nodes[2].StateRole() == Leader {
+			leader2 = 2
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if leader2 == -1 {
+		t.Fatal("majority partition could not elect leader")
+	}
+
+	// Majority partition should make progress
+	if _, err := nodes[leader2].Propose([]byte("during-partition")); err != nil {
+		t.Fatalf("majority leader could not propose: %v", err)
+	}
+}
+
+type dropAllPeer struct {
+	node *Node
+}
+
+func (p *dropAllPeer) PeerURL() string { return "" }
+func (p *dropAllPeer) PreVote(args PreVoteArgs) PreVoteReply {
+	return PreVoteReply{Term: args.Term, VoteGranted: false}
+}
+func (p *dropAllPeer) RequestVote(args RequestVoteArgs) RequestVoteReply {
+	return RequestVoteReply{Term: args.Term, VoteGranted: false}
+}
+func (p *dropAllPeer) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
+	return AppendEntriesReply{Term: args.Term, Success: false, LastLogIndex: 0}
+}
+func (p *dropAllPeer) InstallSnapshot(args InstallSnapshotArgs) InstallSnapshotReply {
+	return InstallSnapshotReply{Term: args.Term}
 }

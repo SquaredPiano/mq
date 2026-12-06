@@ -34,6 +34,22 @@ func (p HTTPPeer) InstallSnapshot(args InstallSnapshotArgs) InstallSnapshotReply
 	return out
 }
 
+func (p HTTPPeer) PreVote(args PreVoteArgs) PreVoteReply {
+	body, err := json.Marshal(args)
+	if err != nil {
+		return PreVoteReply{Term: args.Term, VoteGranted: false}
+	}
+	reply, err := p.post("/raft/pre-vote", body)
+	if err != nil {
+		return PreVoteReply{Term: args.Term, VoteGranted: false}
+	}
+	var out PreVoteReply
+	if err := json.Unmarshal(reply, &out); err != nil {
+		return PreVoteReply{Term: args.Term, VoteGranted: false}
+	}
+	return out
+}
+
 func (p HTTPPeer) RequestVote(args RequestVoteArgs) RequestVoteReply {
 	body, err := json.Marshal(args)
 	if err != nil {
@@ -96,6 +112,23 @@ func HTTPHandler(node *Node, token string) http.Handler {
 		panic("raft node is required")
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("/raft/pre-vote", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Raft-Token")), []byte(token)) != 1 {
+			http.Error(w, "invalid raft token", http.StatusUnauthorized)
+			return
+		}
+		var args PreVoteArgs
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&args); err != nil {
+			http.Error(w, "could not decode pre-vote args", http.StatusBadRequest)
+			return
+		}
+		reply := node.PreVote(args)
+		writeJSON(w, reply)
+	})
 	mux.HandleFunc("/raft/request-vote", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

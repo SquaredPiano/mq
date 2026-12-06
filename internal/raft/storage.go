@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	metaFileName    = "raft.meta"
+	metaFileName     = "raft.meta"
 	logFileName      = "raft.log"
 	membersFileName  = "raft.members"
 	magic            = uint32(0x3BC2A94F)
@@ -21,14 +21,17 @@ const (
 	metaMagic        = uint32(0xBE516C01)
 	metaSize         = metaMagicSize
 	membersMagic     = uint32(0x4D454D52)
-	membersStageName  = "raft.members.stage"
+	membersStageName = "raft.members.stage"
 )
 
 const metaMagicSize = 4 + 8 + 4 + sha256.Size
 
 type MembershipSnap struct {
-	Peers []PeerSpec `json:"peers"`
-	Voter []bool     `json:"voter"`
+	Peers         []PeerSpec `json:"peers"`
+	Voter         []bool     `json:"voter"`
+	JointVoters   []bool     `json:"joint_voters,omitempty"`
+	JointConfig   bool       `json:"joint_config,omitempty"`
+	ConfigVersion uint64     `json:"config_version,omitempty"`
 }
 
 func (s *FileStorage) LoadMembershipSnap() (*MembershipSnap, error) {
@@ -120,12 +123,36 @@ func (s MembershipSnap) MarshalBinary() ([]byte, error) {
 			buf = append(buf, 0)
 		}
 	}
+	buf = appendInt16(buf, int16(len(s.JointVoters)))
+	for _, vot := range s.JointVoters {
+		if vot {
+			buf = append(buf, 1)
+		} else {
+			buf = append(buf, 0)
+		}
+	}
+	if s.JointConfig {
+		buf = append(buf, 1)
+	} else {
+		buf = append(buf, 0)
+	}
+	buf = appendUint64(buf, s.ConfigVersion)
 	return buf, nil
+}
+
+func appendUint64(buf []byte, v uint64) []byte {
+	for i := 0; i < 8; i++ {
+		buf = append(buf, byte(v>>(8*i)))
+	}
+	return buf
 }
 
 func (s *MembershipSnap) UnmarshalBinary(body []byte) (int, error) {
 	s.Peers = nil
 	s.Voter = nil
+	s.JointVoters = nil
+	s.JointConfig = false
+	s.ConfigVersion = 1
 	n, err := readInt16(body, 0)
 	if err != nil {
 		return 0, err
@@ -157,6 +184,27 @@ func (s *MembershipSnap) UnmarshalBinary(body []byte) (int, error) {
 		s.Voter = append(s.Voter, body[pos] == 1)
 		pos++
 	}
+	n, err = readInt16(body, pos)
+	if err != nil {
+		return 0, err
+	}
+	pos += 2
+	for i := int16(0); i < n; i++ {
+		if body[pos] != 0 && body[pos] != 1 {
+			return 0, errors.New("invalid joint voter bit")
+		}
+		s.JointVoters = append(s.JointVoters, body[pos] == 1)
+		pos++
+	}
+	if pos >= len(body) {
+		return pos, nil
+	}
+	s.JointConfig = body[pos] == 1
+	pos++
+	if pos+8 <= len(body) {
+		s.ConfigVersion = binary.LittleEndian.Uint64(body[pos : pos+8])
+		pos += 8
+	}
 	return pos, nil
 }
 
@@ -178,7 +226,7 @@ func readInt16(body []byte, pos int) (int16, error) {
 	if pos+2 > len(body) {
 		return 0, errors.New("read int16 out of range")
 	}
-	return int16(binary.LittleEndian.Uint16(body[pos:pos+2])), nil
+	return int16(binary.LittleEndian.Uint16(body[pos : pos+2])), nil
 }
 
 func readString(body []byte, pos int) (string, int, error) {
@@ -193,9 +241,8 @@ func readString(body []byte, pos int) (string, int, error) {
 	if pos+int(n) > len(body) {
 		return "", pos, errors.New("read string out of range")
 	}
-	return string(body[pos:pos+int(n)]), pos + int(n), nil
+	return string(body[pos : pos+int(n)]), pos + int(n), nil
 }
-
 
 type FileStorage struct {
 	dir string
